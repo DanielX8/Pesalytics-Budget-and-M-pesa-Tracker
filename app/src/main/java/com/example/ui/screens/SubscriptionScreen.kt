@@ -36,7 +36,9 @@ fun SubscriptionScreen(
 ) {
     val allBills by viewModel.bills.collectAsStateWithLifecycle()
     val monthlyBills = allBills.filter { it.cycle == BillCycle.MONTHLY }
-    val isPremium by viewModel.isPremium.collectAsStateWithLifecycle()
+    // Trial users must still be able to buy: only paid Premium hides the purchase UI.
+    val subState by viewModel.subscriptionStateFlow.collectAsStateWithLifecycle()
+    val isPremium = subState.isPremium && !subState.isTrial
     var selectedPlan by remember { mutableStateOf("Yearly") }
     var promoCode by remember { mutableStateOf("") }
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -148,7 +150,7 @@ fun SubscriptionScreen(
                             FeatureBullet("1 month transaction history")
                             FeatureBullet("2 budget categories")
                             FeatureBullet("Summary spending analytics")
-                            if (!isPremium) {
+                            if (subState.isFree) {
                                 Spacer(modifier = Modifier.height(16.dp))
                                 Button(
                                     onClick = {}, enabled = false, modifier = Modifier.fillMaxWidth(),

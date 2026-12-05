@@ -566,7 +566,8 @@ class PesaViewModel(
                             val updated = if (match.isAutoPay) {
                                 match.copy(isPaid = true, lastPaidDate = now, nextDueDate = calculateNextDueDate(match.cycle, match.nextDueDate))
                             } else {
-                                match.copy(isPaid = true, lastPaidDate = now)
+                                // Advance the due date like markBillAsPaid; otherwise checkUpcomingBills resets isPaid immediately.
+                                match.copy(isPaid = true, lastPaidDate = now, nextDueDate = calculateNextDueDate(match.cycle, match.nextDueDate))
                             }
                             repository.updateBill(updated)
                         }
@@ -1042,8 +1043,9 @@ class PesaViewModel(
         val mshwariTxns = transactions.filter { it.type == TransactionType.MSHWARI_TRANSFER }
         val hasMshwari = mshwariTxns.isNotEmpty()
         val mshwariBalance = mshwariTxns.maxByOrNull { it.timestamp }?.mshwariBalanceAfter ?: 0.0
-        val mshwariTotalSaved = mshwariTxns.filter { it.category == "Mshwari Deposit" }.sumOf { it.amount }
-        val mshwariTotalWithdrawn = mshwariTxns.filter { it.category == "Mshwari Withdrawal" }.sumOf { it.amount }
+        // Parser stores every M-Shwari row as "Savings"; direction is only in the SMS wording.
+        val mshwariTotalSaved = mshwariTxns.filter { it.originalSms?.contains("transferred to", ignoreCase = true) == true }.sumOf { it.amount }
+        val mshwariTotalWithdrawn = mshwariTxns.filter { it.originalSms?.contains("transferred from", ignoreCase = true) == true }.sumOf { it.amount }
 
         // Pochi business wallet state (all-time wallet view)
         val pochiTxns = transactions.filter {

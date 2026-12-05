@@ -141,6 +141,10 @@ class SubscriptionManager(private val context: Context) : PurchasesUpdatedListen
     fun launchBillingFlow(activity: Activity, sku: String, offerToken: String? = null): BillingResult {
         val productDetails = _products.value[sku] ?: return BillingResult.newBuilder()
             .setResponseCode(BillingClient.BillingResponseCode.ITEM_UNAVAILABLE).build()
+        // Subscriptions must carry an offer token; default to the base plan (offerId == null).
+        val offerToken = offerToken ?: productDetails.subscriptionOfferDetails?.let { offers ->
+            (offers.firstOrNull { it.offerId == null } ?: offers.firstOrNull())?.offerToken
+        }
         val params = if (offerToken != null) {
             listOf(BillingFlowParams.ProductDetailsParams.newBuilder()
                 .setProductDetails(productDetails).setOfferToken(offerToken).build())
@@ -214,7 +218,10 @@ class SubscriptionManager(private val context: Context) : PurchasesUpdatedListen
     }
 
     fun grantFromPromo(grant: PromoGrant) {
-        val now = System.currentTimeMillis()
+        // Never downgrade Lifetime; timed grants extend any unexpired paid premium instead of replacing it.
+        if (_state.value.isLifetime && grant !is PromoGrant.Lifetime) return
+        val paidExpiry = prefs.getLong("expiry_ms", 0L)
+        val now = maxOf(System.currentTimeMillis(), if (_state.value.isPremium && !_state.value.isTrial) paidExpiry else 0L)
         when (grant) {
             is PromoGrant.Lifetime -> prefs.edit()
                 .putString("tier", SubscriptionTier.PREMIUM_LIFETIME.name)
@@ -229,7 +236,7 @@ class SubscriptionManager(private val context: Context) : PurchasesUpdatedListen
                 .putString("tier", SubscriptionTier.PREMIUM_YEARLY.name)
                 .putLong("expiry_ms", now + TimeUnit.DAYS.toMillis(366)).apply()
             is PromoGrant.Trial14Days, is PromoGrant.Trial30Days -> prefs.edit()
-                .putLong("trial_start_ms", now).apply()
+                .putLong("trial_start_ms", System.currentTimeMillis()).apply()
         }
         _state.value = loadStateFromPrefs()
     }
