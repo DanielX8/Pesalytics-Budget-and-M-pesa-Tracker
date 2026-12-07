@@ -446,7 +446,7 @@ class PesaViewModel(
             isFirstSync.value = !hasSyncedBefore
 
             val transactionsList = mutableListOf<Transaction>()
-            val pendingFulizaEnrichments = mutableMapOf<String, Triple<Double, String?, Double>>() // ref → (outstanding, dueDate, accessFee)
+            val pendingFulizaEnrichments = mutableMapOf<String, FulizaEnrichment>() // ref → companion-SMS details
             try {
                 val existingTransactions = repository.allTransactions.first()
                 val existingRefs = existingTransactions.map { "${it.remoteRef}_${it.isFeeTransaction}" }.toSet()
@@ -532,9 +532,10 @@ class PesaViewModel(
                         val enrichment = pendingFulizaEnrichments[transactionsList[i].remoteRef]
                         if (enrichment != null && !transactionsList[i].isFeeTransaction) {
                             transactionsList[i] = transactionsList[i].copy(
-                                fulizaOutstandingBalance = enrichment.first,
-                                fulizaDueDate = enrichment.second,
-                                fee = transactionsList[i].fee + enrichment.third
+                                fulizaOutstandingBalance = enrichment.outstanding,
+                                fulizaDueDate = enrichment.dueDate,
+                                fee = transactionsList[i].fee + enrichment.accessFee,
+                                usedFulizaAmount = enrichment.amount
                             )
                         }
                     }
@@ -548,7 +549,7 @@ class PesaViewModel(
                 val newRefs = transactionsList.map { it.remoteRef }.toSet()
                 for ((ref, enrichment) in pendingFulizaEnrichments) {
                     if (ref !in newRefs) {
-                        repository.enrichFulizaTransaction(ref, enrichment.first, enrichment.second, enrichment.third)
+                        repository.enrichFulizaTransaction(ref, enrichment.outstanding, enrichment.dueDate, enrichment.accessFee, enrichment.amount)
                     }
                 }
 
@@ -642,6 +643,9 @@ class PesaViewModel(
         }
     }
 
+    /** Fuliza companion-SMS details for the paired transaction (same receipt ref). */
+    private data class FulizaEnrichment(val outstanding: Double, val dueDate: String?, val accessFee: Double, val amount: Double)
+
     private data class SmsFields(
         val receipt: String,
         val amount: Double,
@@ -655,7 +659,7 @@ class PesaViewModel(
         body: String,
         timestamp: Long,
         customRules: List<com.pesalytics.model.CustomRule>,
-        pendingEnrichments: MutableMap<String, Triple<Double, String?, Double>>
+        pendingEnrichments: MutableMap<String, FulizaEnrichment>
     ): List<Transaction> {
         val results = mutableListOf<Transaction>()
 
@@ -669,10 +673,11 @@ class PesaViewModel(
             )
             outstandingRegex.find(body)?.let { match ->
                 val ref = match.groupValues[1]
+                val fulizaAmount = match.groupValues[2].replace(",", "").toDoubleOrNull() ?: 0.0
                 val accessFee = match.groupValues[3].replace(",", "").toDoubleOrNull() ?: 0.0
                 val outstandingBalance = match.groupValues[4].replace(",", "").toDoubleOrNull() ?: 0.0
                 val dueDate = match.groupValues[5]
-                pendingEnrichments[ref] = Triple(outstandingBalance, dueDate, accessFee)
+                pendingEnrichments[ref] = FulizaEnrichment(outstandingBalance, dueDate, accessFee, fulizaAmount)
             }
             return results // empty — no duplicate transaction for the companion SMS
         }
@@ -681,7 +686,7 @@ class PesaViewModel(
         if (body.contains("has been used to", ignoreCase = true) &&
             body.contains("pay your outstanding Fuliza", ignoreCase = true)) {
             val fulizaRepayRegex = Regex(
-                """([A-Z0-9]+)\s+Confirmed\.\s+Ksh\s*([\d,]+\.\d{2})\s+from your M-PESA has been used to (?:fully|partially) pay your outstanding Fuliza M-PESA\.?\s*(?:Your )?[Aa]vailable Fuliza M-PESA limit is Ksh\s*([\d,]+\.\d{2})\.?\s*Your M-PESA balance is\s*(?:Ksh\s*)?([\d,]+\.?\d{0,2})\.?""",
+                """([A-Z0-9]+)\s+Confirmed\.\s+Ksh\s*([\d,]+\.\d{2})\s+from your (?:Fuliza )?M-PESA has been used to (?:fully|partially) pay your outstanding Fuliza M-PESA\.?\s*(?:Your )?[Aa]vailable Fuliza M-PESA limit is Ksh\s*([\d,]+\.\d{2})\.?\s*Your (?:Fuliza )?M-PESA balance is\s*(?:Ksh\s*)?([\d,]+\.?\d{0,2})\.?""",
                 RegexOption.IGNORE_CASE
             )
             fulizaRepayRegex.find(body)?.let { m ->
@@ -860,7 +865,12 @@ class PesaViewModel(
             }
         }
 
-        if (fields == null) {
+        // Fallback only for confirmed money movements; failed, reversed, balance and limit notices are not transactions.
+        val looksLikeTransaction = body.contains("Confirmed", ignoreCase = true) &&
+            !body.startsWith("Failed", ignoreCase = true) &&
+            !body.contains("reversed", ignoreCase = true) &&
+            listOf("sent to", "paid to", "received", "Withdraw", "airtime").any { body.contains(it, ignoreCase = true) }
+        if (fields == null && looksLikeTransaction) {
             fields = fallbackParseSms(body, timestamp)
             if (fields != null) {
                 matchedType = when {

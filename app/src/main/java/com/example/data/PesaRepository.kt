@@ -104,8 +104,8 @@ class PesaRepository(
         transactionDao.deleteTransaction(id)
     }
 
-    suspend fun enrichFulizaTransaction(ref: String, outstandingBalance: Double, dueDate: String?, accessFee: Double = 0.0) {
-        transactionDao.enrichFulizaTransaction(ref, outstandingBalance, dueDate, accessFee)
+    suspend fun enrichFulizaTransaction(ref: String, outstandingBalance: Double, dueDate: String?, accessFee: Double = 0.0, fulizaAmount: Double = 0.0) {
+        transactionDao.enrichFulizaTransaction(ref, outstandingBalance, dueDate, accessFee, fulizaAmount)
     }
 
     suspend fun getDailyExpense(startOfDay: Long, endOfDay: Long): Double? {
