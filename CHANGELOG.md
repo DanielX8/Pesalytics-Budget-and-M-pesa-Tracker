@@ -5,6 +5,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [1.6.6] - 2026-12-13 · Accuracy & Billing Fixes
+
+### Fixed
+- **Balance checks are no longer expenses**: Balance enquiries and failed payments are ignored, and old wrong entries are removed automatically.
+- **Fuliza**: Repayments are recorded again and the amount borrowed is shown correctly.
+- **M-Shwari, cash deposits and bills**: Correct totals, deposits no longer count as spending, and paid bills stay paid.
+- **Premium**: Subscribing, restoring purchases, promo codes and trial upgrades work as they should.
+
+### Added
+- **Delete a transaction** from its details screen.
+
+---
+
 ## [1.6.5] - 2026-09-17 · Official Contact & Support Email Integration
 
 ### Added
