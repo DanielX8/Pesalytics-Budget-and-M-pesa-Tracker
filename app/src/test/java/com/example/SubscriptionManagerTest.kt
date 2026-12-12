@@ -2,6 +2,7 @@ package com.pesalytics
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import com.pesalytics.data.billing.PromoGrant
 import com.pesalytics.data.billing.SubscriptionManager
 import com.pesalytics.domain.model.SubscriptionTier
 import org.junit.Assert.*
@@ -70,21 +71,21 @@ class SubscriptionManagerTest {
     // SettingsScreen must read from here, not from an independent install_date counter.
 
     @Test
-    fun `trial gives 13 or 14 days remaining immediately after startTrialIfNotStarted`() {
+    fun `trial gives 29 or 30 days remaining immediately after startTrialIfNotStarted`() {
         val manager = SubscriptionManager(context)
         manager.startTrialIfNotStarted()
 
         val daysRemaining = manager.state.value.trialDaysRemaining
-        // toDays() truncates, so a freshly-started trial reports 13 or 14 days
+        // toDays() truncates, so a freshly-started trial reports 29 or 30 days
         assertTrue(
-            "Expected 13–14 days remaining immediately after trial start, got $daysRemaining",
-            daysRemaining in 13..14
+            "Expected 29–30 days remaining immediately after trial start, got $daysRemaining",
+            daysRemaining in 29..30
         )
     }
 
     @Test
-    fun `trial is expired and returns FREE after 15 days`() {
-        val fifteenDaysAgo = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(15)
+    fun `trial is expired and returns FREE after 31 days`() {
+        val fifteenDaysAgo = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(31)
         context.getSharedPreferences("pesa_subscription", Context.MODE_PRIVATE)
             .edit().putLong("trial_start_ms", fifteenDaysAgo).commit()
 
@@ -95,7 +96,7 @@ class SubscriptionManagerTest {
     }
 
     @Test
-    fun `trial is TRIAL tier and isPremium=true within the 14-day window`() {
+    fun `trial is TRIAL tier and isPremium=true within the 30-day window`() {
         val twoDaysAgo = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(2)
         context.getSharedPreferences("pesa_subscription", Context.MODE_PRIVATE)
             .edit().putLong("trial_start_ms", twoDaysAgo).commit()
@@ -104,6 +105,21 @@ class SubscriptionManagerTest {
 
         assertEquals(SubscriptionTier.TRIAL, manager.state.value.tier)
         assertTrue(manager.state.value.isPremium)
-        assertEquals(12, manager.state.value.trialDaysRemaining)
+        assertTrue(manager.state.value.trialDaysRemaining in 27..28)
+    }
+
+    @Test
+    fun `a timed promo never downgrades lifetime`() {
+        val manager = SubscriptionManager(context)
+        manager.grantFromPromo(PromoGrant.Lifetime)
+        manager.grantFromPromo(PromoGrant.Monthly)
+        assertEquals(SubscriptionTier.PREMIUM_LIFETIME, manager.state.value.tier)
+    }
+
+    @Test
+    fun `14-day grant gives 14 days not 30`() {
+        val manager = SubscriptionManager(context)
+        manager.grantFromPromo(PromoGrant.Trial14Days)
+        assertTrue(manager.state.value.trialDaysRemaining in 13..14)
     }
 }

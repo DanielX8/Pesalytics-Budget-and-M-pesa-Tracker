@@ -100,6 +100,16 @@ class PesaRepository(
         return transactionDao.getTransactionByRef(ref)
     }
 
+    /** Deletes SMS-sourced rows whose message moved no money (balance checks, failures, notices). */
+    suspend fun removeNonTransactionRows() {
+        transactionDao.getAllTransactionsOnce()
+            .filter { tx ->
+                !tx.remoteRef.startsWith("MANUAL_") &&
+                    tx.originalSms?.let { MpesaParser.isNonTransactionSms(it) } == true
+            }
+            .forEach { transactionDao.deleteTransaction(it.id) }
+    }
+
     suspend fun deleteTransaction(id: Int) {
         transactionDao.deleteTransaction(id)
     }

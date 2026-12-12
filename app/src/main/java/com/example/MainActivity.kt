@@ -228,16 +228,10 @@ fun PesalyticsApp(viewModel: PesaViewModel, navController: NavHostController) {
     LaunchedEffect(pendingDeepLink) {
         val target = pendingDeepLink ?: return@LaunchedEffect
         viewModel.pendingDeepLink.value = null
-        when {
-            target.startsWith("tx_details/") -> {
-                val ref = target.removePrefix("tx_details/")
-                viewModel.openTransactionDetailsByRef(ref)
-            }
-            target == "budget_planner"    -> navController.navigate(BudgetPlanner)
-            target == "bills"             -> navController.navigate(Bills)
-            target == "goals"             -> navController.navigate(FinancialGoals)
-            target == "all_transactions"  -> navController.navigate(AllTransactions())
-            target == "settings"          -> navController.navigate(Settings)
+        if (target.startsWith("tx_details/")) {
+            viewModel.openTransactionDetailsByRef(target.removePrefix("tx_details/"))
+        } else {
+            navController.openRoute(target)
         }
     }
 
@@ -317,6 +311,7 @@ fun PesalyticsApp(viewModel: PesaViewModel, navController: NavHostController) {
         com.pesalytics.ui.screens.TransactionDetailsSheet(
             transaction = txn,
             onDismiss = { viewModel.closeTransactionDetails() },
+            onDelete = { viewModel.deleteTransaction(txn.id); viewModel.closeTransactionDetails() },
             onEditCategory = {
                 newCategoryName = txn.category
                 showCategoryEdit = true
@@ -549,22 +544,7 @@ fun PesalyticsApp(viewModel: PesaViewModel, navController: NavHostController) {
                         onNavigateToBills = { navController.navigate(Bills) },
                         onNavigateToBudgetPlanner = { navController.navigate(BudgetPlanner) },
                         onNavigateToGoals = { navController.navigate(FinancialGoals) },
-                        onInsightClick = { route ->
-                            when {
-                                route == "budget_planner" -> navController.navigate(BudgetPlanner)
-                                route == "bills" -> navController.navigate(Bills)
-                                route == "analytics" -> navController.navigate(Analytics)
-                                route == "all_transactions" -> navController.navigate(AllTransactions())
-                                route.startsWith("all_transactions?filter=") -> {
-                                    val filter = route.substringAfter("filter=")
-                                    navController.navigate(AllTransactions(filter))
-                                }
-                                route.startsWith("payee_history?payee=") -> {
-                                    val payee = route.substringAfter("payee=")
-                                    navController.navigate(PayeeHistory(android.net.Uri.encode(payee)))
-                                }
-                            }
-                        }
+                        onInsightClick = { route -> navController.openRoute(route) }
                     )
                 }
                 composable<Analytics>(
@@ -673,5 +653,17 @@ fun PesalyticsApp(viewModel: PesaViewModel, navController: NavHostController) {
     }
 }
 
-
-
+/** Maps a notification or insight route string to a screen. */
+private fun androidx.navigation.NavController.openRoute(target: String) {
+    when {
+        target == "budget_planner" -> navigate(BudgetPlanner)
+        target == "bills" -> navigate(Bills)
+        target == "goals" -> navigate(FinancialGoals)
+        target == "analytics" -> navigate(Analytics)
+        target == "settings" -> navigate(Settings)
+        target == "all_transactions" || target == "payee_history" -> navigate(AllTransactions())
+        target.startsWith("all_transactions?filter=") -> navigate(AllTransactions(target.substringAfter("filter=")))
+        target.startsWith("payee_history?payee=") ->
+            navigate(PayeeHistory(android.net.Uri.encode(target.substringAfter("payee="))))
+    }
+}

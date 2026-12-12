@@ -165,6 +165,7 @@ fun PayeeHistoryScreen(payee: String, viewModel: PesaViewModel, onNavigateBack: 
         TransactionDetailsSheet(
             transaction = tx,
             onDismiss = { selectedTransaction = null },
+            onDelete = { viewModel.deleteTransaction(tx.id); selectedTransaction = null },
             onEditCategory = { showCategoryEdit = true },
             onShare = { selectedTransaction = null }
         )

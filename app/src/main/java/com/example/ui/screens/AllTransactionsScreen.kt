@@ -329,6 +329,7 @@ fun AllTransactionsScreen(viewModel: PesaViewModel, initialFilter: String = "All
         TransactionDetailsSheet(
             transaction = txn,
             onDismiss = { showTransactionDetails = false },
+            onDelete = { viewModel.deleteTransaction(txn.id); showTransactionDetails = false },
             onEditCategory = { showCategoryEdit = true },
             onViewPayeeHistory = if (navController != null) {
                 {

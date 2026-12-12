@@ -39,6 +39,14 @@ fun SubscriptionScreen(
     // Trial users must still be able to buy: only paid Premium hides the purchase UI.
     val subState by viewModel.subscriptionStateFlow.collectAsStateWithLifecycle()
     val isPremium = subState.isPremium && !subState.isTrial
+    // Prices come from Google Play so the screen always matches checkout.
+    val emptyProducts = remember { kotlinx.coroutines.flow.MutableStateFlow(emptyMap<String, com.android.billingclient.api.ProductDetails>()) }
+    val products by (viewModel.subscriptionManager?.products ?: emptyProducts).collectAsStateWithLifecycle()
+    fun price(sku: String): String = products[sku]?.let { p ->
+        p.oneTimePurchaseOfferDetails?.formattedPrice
+            ?: p.subscriptionOfferDetails?.let { offers -> offers.firstOrNull { it.offerId == null } ?: offers.firstOrNull() }
+                ?.pricingPhases?.pricingPhaseList?.lastOrNull()?.formattedPrice
+    } ?: "—"
     var selectedPlan by remember { mutableStateOf("Yearly") }
     var promoCode by remember { mutableStateOf("") }
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -102,12 +110,12 @@ fun SubscriptionScreen(
                 item {
                     Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                            PricingCard("Monthly", "KES 169", isSelected = selectedPlan == "Monthly", modifier = Modifier.weight(1f)) { selectedPlan = "Monthly" }
-                            PricingCard("Quarterly", "KES 409", isSelected = selectedPlan == "Quarterly", modifier = Modifier.weight(1f)) { selectedPlan = "Quarterly" }
+                            PricingCard("Monthly", price(com.pesalytics.data.billing.BillingConfig.SKU_MONTHLY), isSelected = selectedPlan == "Monthly", modifier = Modifier.weight(1f)) { selectedPlan = "Monthly" }
+                            PricingCard("Quarterly", price(com.pesalytics.data.billing.BillingConfig.SKU_QUARTERLY), isSelected = selectedPlan == "Quarterly", modifier = Modifier.weight(1f)) { selectedPlan = "Quarterly" }
                         }
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                            PricingCard("Yearly", "KES 1,499", badge = "BEST VALUE", isSelected = selectedPlan == "Yearly", modifier = Modifier.weight(1f)) { selectedPlan = "Yearly" }
-                            PricingCard("Lifetime", "KES 4,999", isSelected = selectedPlan == "Lifetime", modifier = Modifier.weight(1f)) { selectedPlan = "Lifetime" }
+                            PricingCard("Yearly", price(com.pesalytics.data.billing.BillingConfig.SKU_YEARLY), badge = "BEST VALUE", isSelected = selectedPlan == "Yearly", modifier = Modifier.weight(1f)) { selectedPlan = "Yearly" }
+                            PricingCard("Lifetime", price(com.pesalytics.data.billing.BillingConfig.SKU_LIFETIME), isSelected = selectedPlan == "Lifetime", modifier = Modifier.weight(1f)) { selectedPlan = "Lifetime" }
                         }
                     }
                 }
@@ -147,8 +155,8 @@ fun SubscriptionScreen(
                             Spacer(modifier = Modifier.height(16.dp))
                             FeatureBullet("Automated M-PESA SMS parsing")
                             FeatureBullet("Manual cash & non-M-PESA entry")
-                            FeatureBullet("1 month transaction history")
-                            FeatureBullet("2 budget categories")
+                            FeatureBullet("Full transaction history")
+                            FeatureBullet("Overall monthly budget, 1 savings goal")
                             FeatureBullet("Summary spending analytics")
                             if (subState.isFree) {
                                 Spacer(modifier = Modifier.height(16.dp))
@@ -203,7 +211,7 @@ fun SubscriptionScreen(
                                                 "Lifetime" -> com.pesalytics.data.billing.BillingConfig.SKU_LIFETIME
                                                 else -> com.pesalytics.data.billing.BillingConfig.SKU_YEARLY
                                             }
-                                            viewModel.subscriptionManager?.launchBillingFlow(activity, sku)
+                                            viewModel.launchPurchase(activity, sku)
                                         }
                                 ) {
                                     Box(modifier = Modifier.fillMaxWidth().height(48.dp), contentAlignment = Alignment.Center) {
@@ -231,15 +239,15 @@ fun SubscriptionScreen(
                             Text("FREE", modifier = Modifier.weight(1f), fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodySmall)
                             Text("PREMIUM", modifier = Modifier.weight(1f), fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodySmall)
                         }
-                        ComparisonRow("Transaction history", "1 month", "Unlimited")
+                        ComparisonRow("Transaction history", "Unlimited", "Unlimited")
                         HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
-                        ComparisonRow("Budget categories", "2", "Unlimited")
+                        ComparisonRow("Budget categories", "Overall only", "Unlimited")
                         HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
                         ComparisonRow("Analytics", "Summary", "Full suite")
                         HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
-                        ComparisonRow("Bill reminders", "—", "Unlimited")
+                        ComparisonRow("Bill reminders", "Unlimited", "Unlimited")
                         HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
-                        ComparisonRow("Savings goals", "—", "Unlimited")
+                        ComparisonRow("Savings goals", "1", "Unlimited")
                         HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
                         ComparisonRow("Financial statements", "—", "PDF & CSV")
                     }

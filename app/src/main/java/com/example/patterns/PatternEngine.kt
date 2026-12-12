@@ -77,7 +77,7 @@ class PatternEngine {
         !t.isFeeTransaction
 
     private fun monthStart(monthsAgo: Int): Long {
-        return Calendar.getInstance(java.util.TimeZone.getTimeZone("Africa/Nairobi")).apply {
+        return Calendar.getInstance(java.util.TimeZone.getDefault()).apply {
             add(Calendar.MONTH, -monthsAgo)
             set(Calendar.DAY_OF_MONTH, 1)
             set(Calendar.HOUR_OF_DAY, 0)
@@ -113,7 +113,7 @@ class PatternEngine {
     }
 
     private fun computeSpendVelocity(transactions: List<Transaction>): SpendVelocity? {
-        val cal = Calendar.getInstance(java.util.TimeZone.getTimeZone("Africa/Nairobi"))
+        val cal = Calendar.getInstance(java.util.TimeZone.getDefault())
         val daysInMonth = cal.getActualMaximum(Calendar.DAY_OF_MONTH)
         val daysElapsed = cal.get(Calendar.DAY_OF_MONTH)
         if (daysElapsed == 0) return null
@@ -134,7 +134,7 @@ class PatternEngine {
 
     private fun computeFulizaTrend(transactions: List<Transaction>): List<FulizaMonthPoint> {
         val monthFmt = SimpleDateFormat("yyyy-MM", Locale.ROOT).apply {
-            timeZone = java.util.TimeZone.getTimeZone("Africa/Nairobi")
+            timeZone = java.util.TimeZone.getDefault()
         }
         return transactions
             .filter { it.usedFulizaAmount > 0 || it.category.equals("Fuliza", ignoreCase = true) }

@@ -102,10 +102,7 @@ fun NotificationsScreen(
                         notification = notification,
                         onClick = {
                             viewModel.markNotificationAsRead(notification.id)
-                            notification.actionRoute?.let { route ->
-                                // Optional deep linking inside app
-                                // navController.navigate(route)
-                            }
+                            notification.actionRoute?.let { viewModel.pendingDeepLink.value = it }
                         },
                         onDelete = { viewModel.deleteNotification(notification.id) }
                     )

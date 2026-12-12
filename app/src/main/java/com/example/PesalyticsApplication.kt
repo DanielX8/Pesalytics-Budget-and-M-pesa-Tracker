@@ -12,7 +12,11 @@ import com.pesalytics.workers.MonthlyReportWorker
 import java.util.Calendar
 import java.util.concurrent.TimeUnit
 
-class PesalyticsApplication : Application() {
+class PesalyticsApplication : Application(), androidx.work.Configuration.Provider {
+    // Lets WorkManager initialise on demand (also what makes Robolectric tests start).
+    override val workManagerConfiguration: androidx.work.Configuration
+        get() = androidx.work.Configuration.Builder().build()
+
     val database by lazy { AppDatabase.getDatabase(this) }
     val repository by lazy {
         PesaRepository(

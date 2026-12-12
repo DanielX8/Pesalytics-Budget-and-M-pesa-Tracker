@@ -260,6 +260,13 @@ class PesaViewModel(
         checkUpcomingBills()
         drainWorkerNotifications(prefs)
         
+        if (!prefs.getBoolean("has_run_non_txn_cleanup_v1", false)) {
+            viewModelScope.launch(Dispatchers.IO) {
+                repository.removeNonTransactionRows()
+                prefs.edit().putBoolean("has_run_non_txn_cleanup_v1", true).apply()
+            }
+        }
+
         // F-13: Retroactive Category Analysis Migration
         if (!prefs.getBoolean("has_run_category_migration_v2", false)) {
             reanalyseMerchantCategories()
@@ -446,7 +453,8 @@ class PesaViewModel(
             isFirstSync.value = !hasSyncedBefore
 
             val transactionsList = mutableListOf<Transaction>()
-            val pendingFulizaEnrichments = mutableMapOf<String, FulizaEnrichment>() // ref → companion-SMS details
+            val seenKeys = HashSet<String>()
+            val pendingFulizaEnrichments = mutableMapOf<String, com.pesalytics.data.MpesaParser.FulizaEnrichment>() // ref → companion-SMS details
             try {
                 val existingTransactions = repository.allTransactions.first()
                 val existingRefs = existingTransactions.map { "${it.remoteRef}_${it.isFeeTransaction}" }.toSet()
@@ -497,11 +505,11 @@ class PesaViewModel(
                             val timestamp = cursor.getLong(dateIndex)
                             if (timestamp > latestTimestamp) latestTimestamp = timestamp
 
-                            val extractedTransactions = parseMpesaSms(body, timestamp, customRules, pendingFulizaEnrichments)
+                            val extractedTransactions = com.pesalytics.data.MpesaParser.parseMpesaSms(body, timestamp, customRules, pendingFulizaEnrichments)
                             for (transaction in extractedTransactions) {
                                 val uniqueKey = "${transaction.remoteRef}_${transaction.isFeeTransaction}"
                                 if (existingRefs.contains(uniqueKey)) continue
-                                if (!transactionsList.any { "${it.remoteRef}_${it.isFeeTransaction}" == uniqueKey }) {
+                                if (seenKeys.add(uniqueKey)) {
                                     transactionsList.add(transaction)
                                 }
                             }
@@ -557,6 +565,9 @@ class PesaViewModel(
                     // Auto-match newly synced transactions against tracked bills
                     val currentBills = repository.allBills.first()
                     for (transaction in transactionsList) {
+                        // Only money going out can pay a bill.
+                        if (transaction.isIncome() || transaction.isTransfer() || transaction.isFeeTransaction ||
+                            transaction.type == TransactionType.FULIZA) continue
                         val match = currentBills.find { bill ->
                             bill.payee.isNotBlank() &&
                             !bill.isPaid &&
@@ -643,329 +654,6 @@ class PesaViewModel(
         }
     }
 
-    /** Fuliza companion-SMS details for the paired transaction (same receipt ref). */
-    private data class FulizaEnrichment(val outstanding: Double, val dueDate: String?, val accessFee: Double, val amount: Double)
-
-    private data class SmsFields(
-        val receipt: String,
-        val amount: Double,
-        val payee: String,
-        val balance: Double,
-        val fee: Double,
-        val accountRef: String?
-    )
-
-    private suspend fun parseMpesaSms(
-        body: String,
-        timestamp: Long,
-        customRules: List<com.pesalytics.model.CustomRule>,
-        pendingEnrichments: MutableMap<String, FulizaEnrichment>
-    ): List<Transaction> {
-        val results = mutableListOf<Transaction>()
-
-        // Fuliza companion SMS: captures outstanding balance, access fee, and due date.
-        // Stores in pendingEnrichments map — applied to the paired transaction after all SMS are parsed,
-        // fixing the timing bug where enrichFulizaTransaction fired before insertTransactions.
-        if (body.contains("Total Fuliza M-PESA outstanding amount is", ignoreCase = true)) {
-            val outstandingRegex = Regex(
-                """([A-Z0-9]+).*?Fuliza M-PESA amount is Ksh\s*([\d,]+\.\d{2}).*?Access Fee charged Ksh\s*([\d,]+\.\d{2}).*?Total Fuliza M-PESA outstanding amount is Ksh([\d,]+\.\d{2}).*?[Dd]ue on (\d{1,2}/\d{1,2}/\d{2,4})""",
-                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
-            )
-            outstandingRegex.find(body)?.let { match ->
-                val ref = match.groupValues[1]
-                val fulizaAmount = match.groupValues[2].replace(",", "").toDoubleOrNull() ?: 0.0
-                val accessFee = match.groupValues[3].replace(",", "").toDoubleOrNull() ?: 0.0
-                val outstandingBalance = match.groupValues[4].replace(",", "").toDoubleOrNull() ?: 0.0
-                val dueDate = match.groupValues[5]
-                pendingEnrichments[ref] = FulizaEnrichment(outstandingBalance, dueDate, accessFee, fulizaAmount)
-            }
-            return results // empty — no duplicate transaction for the companion SMS
-        }
-
-        // === Fuliza repayment ("has been used to fully/partially pay your outstanding Fuliza M-PESA") ===
-        if (body.contains("has been used to", ignoreCase = true) &&
-            body.contains("pay your outstanding Fuliza", ignoreCase = true)) {
-            val fulizaRepayRegex = Regex(
-                """([A-Z0-9]+)\s+Confirmed\.\s+Ksh\s*([\d,]+\.\d{2})\s+from your (?:Fuliza )?M-PESA has been used to (?:fully|partially) pay your outstanding Fuliza M-PESA\.?\s*(?:Your )?[Aa]vailable Fuliza M-PESA limit is Ksh\s*([\d,]+\.\d{2})\.?\s*Your (?:Fuliza )?M-PESA balance is\s*(?:Ksh\s*)?([\d,]+\.?\d{0,2})\.?""",
-                RegexOption.IGNORE_CASE
-            )
-            fulizaRepayRegex.find(body)?.let { m ->
-                val receipt = m.groupValues[1]
-                val amount = m.groupValues[2].replace(",", "").toDoubleOrNull() ?: 0.0
-                val availableLimit = m.groupValues[3].replace(",", "").toDoubleOrNull() ?: 0.0
-                val mpesaBalance = m.groupValues[4].replace(",", "").toDoubleOrNull() ?: 0.0
-                results.add(Transaction(
-                    amount = amount,
-                    payee = "Fuliza M-PESA",
-                    timestamp = timestamp,
-                    type = TransactionType.FULIZA,
-                    remoteRef = receipt,
-                    category = if (body.contains("fully", ignoreCase = true))
-                        "Fuliza Full Repayment"
-                    else
-                        "Fuliza Partial Repayment",
-                    fee = 0.0,
-                    balanceAfter = mpesaBalance,
-                    fulizaLimitAfter = availableLimit,
-                    fulizaOutstandingBalance = 0.0,
-                    originalSms = body
-                ))
-                return results
-            }
-        }
-
-        // === Mshwari transfer — insert before RECEIVE_MONEY to avoid misclassification ===
-        if (body.contains("M-Shwari", ignoreCase = true) && body.contains("transferred", ignoreCase = true)) {
-            val mshwariWithdrawRegex = Regex(
-                """([A-Z0-9]+)\s+Confirmed\.?\s*Ksh\s*([\d,]+\.\d{2})\s+transferred from (?:your )?M-Shwari (?:saving |savings |lock savings )?account on\s+(\d{1,2}/\d{1,2}/\d{2,4})\s+at\s+(\d{1,2}:\d{2}\s*[APM]{2})\.?\s*(?:New )?M-Shwari (?:saving |savings |lock savings )?account balance is Ksh\s*([\d,]+\.\d{2})\.?\s*(?:New )?M-PESA balance is Ksh\s*([\d,]+\.\d{2})""",
-                RegexOption.IGNORE_CASE
-            )
-            val mshwariDepositRegex = Regex(
-                """([A-Z0-9]+)\s+Confirmed\.?\s*Ksh\s*([\d,]+\.\d{2})\s+transferred to (?:your )?M-Shwari (?:saving |savings |lock savings )?account on\s+(\d{1,2}/\d{1,2}/\d{2,4})\s+at\s+(\d{1,2}:\d{2}\s*[APM]{2})\.?\s*(?:New )?M-PESA balance is Ksh\s*([\d,]+\.\d{2})\.?\s*(?:New )?M-Shwari (?:saving |savings |lock savings )?account balance is Ksh\s*([\d,]+\.\d{2})""",
-                RegexOption.IGNORE_CASE
-            )
-            mshwariWithdrawRegex.find(body)?.let { m ->
-                val amount = m.groupValues[2].replace(",", "").toDoubleOrNull() ?: 0.0
-                val mshwariBalance = m.groupValues[5].replace(",", "").toDoubleOrNull() ?: 0.0
-                val mpesaBalance = m.groupValues[6].replace(",", "").toDoubleOrNull() ?: 0.0
-                results.add(Transaction(
-                    amount = amount, payee = "M-Shwari", timestamp = timestamp,
-                    type = TransactionType.MSHWARI_TRANSFER, remoteRef = m.groupValues[1],
-                    category = "Savings", fee = 0.0,
-                    balanceAfter = mpesaBalance, mshwariBalanceAfter = mshwariBalance, originalSms = body
-                ))
-                return results
-            }
-            mshwariDepositRegex.find(body)?.let { m ->
-                val amount = m.groupValues[2].replace(",", "").toDoubleOrNull() ?: 0.0
-                val mpesaBalance = m.groupValues[5].replace(",", "").toDoubleOrNull() ?: 0.0
-                val mshwariBalance = m.groupValues[6].replace(",", "").toDoubleOrNull() ?: 0.0
-                results.add(Transaction(
-                    amount = amount, payee = "M-Shwari", timestamp = timestamp,
-                    type = TransactionType.MSHWARI_TRANSFER, remoteRef = m.groupValues[1],
-                    category = "Savings", fee = 0.0,
-                    balanceAfter = mpesaBalance, mshwariBalanceAfter = mshwariBalance, originalSms = body
-                ))
-                return results
-            }
-        }
-
-        // === Pochi la Biashara (business wallet owner) ===
-        // P2/P3: internal M-PESA ↔ Pochi transfers ("has been moved from your X account to your Y account")
-        if (body.contains("has been moved from your", ignoreCase = true) &&
-            body.contains("account to your", ignoreCase = true)) {
-            val pochiTransferRegex = Regex(
-                """([A-Z0-9]+)\s+Confirmed,\s+Ksh\s*([\d,]+\.\d{2})\s+has been moved from your (M-PESA|Pochi|business) account to your (M-PESA|Pochi|business) account on\s+(\d{1,2}/\d{1,2}/\d{2,4})\s+at\s+(\d{1,2}:\d{2}\s*[APM]{2})\.?\s*New (?:business|Pochi) balance is Ksh\s*([\d,]+\.\d{2})\.?\s*New M-PESA balance is Ksh\s*([\d,]+\.\d{2})""",
-                RegexOption.IGNORE_CASE
-            )
-            pochiTransferRegex.find(body)?.let { m ->
-                val sourceAccount = m.groupValues[3]
-                val amount = m.groupValues[2].replace(",", "").toDoubleOrNull() ?: 0.0
-                val pochiBalance = m.groupValues[7].replace(",", "").toDoubleOrNull() ?: 0.0
-                val mpesaBalance = m.groupValues[8].replace(",", "").toDoubleOrNull() ?: 0.0
-                val category = "Business"
-                results.add(Transaction(
-                    amount = amount, payee = "Pochi la Biashara", timestamp = timestamp,
-                    type = TransactionType.POCHI_TRANSFER, remoteRef = m.groupValues[1],
-                    category = category, fee = 0.0,
-                    balanceAfter = mpesaBalance, pochiBalanceAfter = pochiBalance, originalSms = body
-                ))
-                return results
-            }
-        }
-
-        // P4: customer payment received into Pochi ("You have received...New Pochi/business balance is")
-        if ((body.contains("New Pochi balance is", ignoreCase = true) ||
-             body.contains("New business balance is", ignoreCase = true)) &&
-            body.contains("You have received", ignoreCase = true)) {
-            val pochiReceiveRegex = Regex(
-                """([A-Z0-9]+)\s+Confirmed\.\s*You have received Ksh\s*([\d,]+\.\d{2})\s+from\s+(.+?)\s+on\s+(\d{1,2}/\d{1,2}/\d{2,4})\s+at\s+(\d{1,2}:\d{2}\s*[APM]{2})\.?\s*New (?:Pochi|business) balance is Ksh\s*([\d,]+\.\d{2})""",
-                RegexOption.IGNORE_CASE
-            )
-            pochiReceiveRegex.find(body)?.let { m ->
-                val amount = m.groupValues[2].replace(",", "").toDoubleOrNull() ?: 0.0
-                val payer = m.groupValues[3].trim().replace(Regex("\\s+"), " ")
-                val pochiBalance = m.groupValues[6].replace(",", "").toDoubleOrNull() ?: 0.0
-                results.add(Transaction(
-                    amount = amount, payee = payer, timestamp = timestamp,
-                    type = TransactionType.POCHI_RECEIVE, remoteRef = m.groupValues[1],
-                    category = "Business", fee = 0.0,
-                    balanceAfter = 0.0, pochiBalanceAfter = pochiBalance, originalSms = body
-                ))
-                return results
-            }
-        }
-
-        // P1: send from business wallet to a person ("Confirmed. Ksh...sent to...New Pochi/business balance is")
-        if ((body.contains("New business balance is", ignoreCase = true) ||
-             body.contains("New Pochi balance is", ignoreCase = true)) &&
-            body.contains("sent to", ignoreCase = true)) {
-            val pochiSendRegex = Regex(
-                """([A-Z0-9]+)\s+Confirmed\.\s*Ksh\s*([\d,]+\.\d{2})\s+sent to\s+(.+?)\s+on\s+(\d{1,2}/\d{1,2}/\d{2,4})\s+at\s+(\d{1,2}:\d{2}\s*[APM]{2})\.?\s*New (?:Pochi|business) balance is Ksh\s*([\d,]+\.\d{2})""",
-                RegexOption.IGNORE_CASE
-            )
-            pochiSendRegex.find(body)?.let { m ->
-                val amount = m.groupValues[2].replace(",", "").toDoubleOrNull() ?: 0.0
-                val payee = m.groupValues[3].trim()
-                val pochiBalance = m.groupValues[6].replace(",", "").toDoubleOrNull() ?: 0.0
-                results.add(Transaction(
-                    amount = amount, payee = payee, timestamp = timestamp,
-                    type = TransactionType.POCHI_SEND, remoteRef = m.groupValues[1],
-                    category = "Business", fee = 0.0,
-                    balanceAfter = 0.0, pochiBalanceAfter = pochiBalance, originalSms = body
-                ))
-                return results
-            }
-        }
-
-        // Secondary Fuliza Overdraft Match
-        val fulizaRegex = Regex("Fuliza M-Pesa amount is Ksh([\\d,]+\\.\\d{2})", RegexOption.IGNORE_CASE)
-        val fulizaMatch = fulizaRegex.find(body)
-        val usedFulizaAmount = fulizaMatch?.groupValues?.getOrNull(1)?.replace(",", "")?.toDoubleOrNull() ?: 0.0
-
-        data class RuleEntry(val type: TransactionType, val regex: Regex, val extract: (MatchResult) -> SmsFields?)
-
-        val rules = listOf(
-            RuleEntry(TransactionType.BUY_GOODS, Regex("([A-Z0-9]+)\\s+Confirmed\\.?\\s*Ksh([\\d,]+\\.\\d{2})\\s+paid to\\s+(.+?)\\s+on\\s+(\\d{1,2}/\\d{1,2}/\\d{2,4})\\s+at\\s+(\\d{1,2}:\\d{2}\\s*[APM]{2})\\.?\\s*New M-PESA balance is Ksh([\\d,]+\\.\\d{2})\\.(?:\\s*Transaction cost,?\\s*Ksh([\\d,]+\\.\\d{2})\\.?)?", RegexOption.IGNORE_CASE)) { m ->
-                SmsFields(m.groupValues[1], m.groupValues[2].replace(",","").toDoubleOrNull() ?: 0.0, m.groupValues[3].trim().trimEnd('.'), m.groupValues[6].replace(",","").toDoubleOrNull() ?: 0.0, m.groupValues.getOrNull(7)?.replace(",","")?.toDoubleOrNull() ?: 0.0, null)
-            },
-            RuleEntry(TransactionType.PAYBILL, Regex("([A-Z0-9]+)\\s+Confirmed\\.?\\s*Ksh([\\d,]+\\.\\d{2})\\s+(?:sent to|paid to)\\s+(.+?)\\.?\\s*(?:for account|Account Number)\\s+(.+?)\\s+on\\s+(\\d{1,2}/\\d{1,2}/\\d{2,4})\\s+at\\s+(\\d{1,2}:\\d{2}\\s*[APM]{2})\\.?\\s*New M-PESA balance is Ksh([\\d,]+\\.\\d{2})\\.(?:\\s*Transaction cost,?\\s*Ksh([\\d,]+\\.\\d{2})\\.?)?", RegexOption.IGNORE_CASE)) { m ->
-                SmsFields(m.groupValues[1], m.groupValues[2].replace(",","").toDoubleOrNull() ?: 0.0, m.groupValues[3].trim().trimEnd('.'), m.groupValues[7].replace(",","").toDoubleOrNull() ?: 0.0, m.groupValues.getOrNull(8)?.replace(",","")?.toDoubleOrNull() ?: 0.0, m.groupValues[4].trim())
-            },
-            RuleEntry(TransactionType.SEND_MONEY, Regex("([A-Z0-9]+)\\s+Confirmed\\.?\\s*Ksh([\\d,]+\\.\\d{2})\\s+sent to\\s+(.+?)\\s+(\\d{7,15})\\s+on\\s+(\\d{1,2}/\\d{1,2}/\\d{2,4})\\s+at\\s+(\\d{1,2}:\\d{2}\\s*[APM]{2})\\.?\\s*New M-PESA balance is Ksh([\\d,]+\\.\\d{2})\\.(?:\\s*Transaction cost,?\\s*Ksh([\\d,]+\\.\\d{2})\\.?)?", RegexOption.IGNORE_CASE)) { m ->
-                SmsFields(m.groupValues[1], m.groupValues[2].replace(",","").toDoubleOrNull() ?: 0.0, m.groupValues[3].trim(), m.groupValues[7].replace(",","").toDoubleOrNull() ?: 0.0, m.groupValues.getOrNull(8)?.replace(",","")?.toDoubleOrNull() ?: 0.0, null)
-            },
-            RuleEntry(TransactionType.RECEIVE_MONEY, Regex("([A-Z0-9]+)\\s+Confirmed\\.?\\s*You have received Ksh([\\d,]+\\.\\d{2})\\s+from\\s+(.+?)\\s+(\\d{7,15})\\s+on\\s+(\\d{1,2}/\\d{1,2}/\\d{2,4})\\s+at\\s+(\\d{1,2}:\\d{2}\\s*[APM]{2})\\.?\\s*New M-PESA balance is Ksh([\\d,]+\\.\\d{2})", RegexOption.IGNORE_CASE)) { m ->
-                SmsFields(m.groupValues[1], m.groupValues[2].replace(",","").toDoubleOrNull() ?: 0.0, m.groupValues[3].trim(), m.groupValues[7].replace(",","").toDoubleOrNull() ?: 0.0, 0.0, null)
-            },
-            RuleEntry(TransactionType.WITHDRAW, Regex("([A-Z0-9]+)\\s+Confirmed\\.?\\s*on\\s+(\\d{1,2}/\\d{1,2}/\\d{2,4})\\s+at\\s+(\\d{1,2}:\\d{2}\\s*[APM]{2})\\s+Withdraw Ksh([\\d,]+\\.\\d{2})\\s+from\\s+(.+?)\\.?\\s*New M-PESA balance is Ksh([\\d,]+\\.\\d{2})\\.(?:\\s*Transaction cost,?\\s*Ksh([\\d,]+\\.\\d{2})\\.?)?", RegexOption.IGNORE_CASE)) { m ->
-                SmsFields(m.groupValues[1], m.groupValues[4].replace(",","").toDoubleOrNull() ?: 0.0, m.groupValues[5].trim().trimEnd('.'), m.groupValues[6].replace(",","").toDoubleOrNull() ?: 0.0, m.groupValues.getOrNull(7)?.replace(",","")?.toDoubleOrNull() ?: 0.0, null)
-            },
-            RuleEntry(TransactionType.AIRTIME, Regex("([A-Z0-9]+)\\s+Confirmed\\.?\\s*You bought Ksh([\\d,]+\\.\\d{2})\\s+of airtime on\\s+(\\d{1,2}/\\d{1,2}/\\d{2,4})\\s+at\\s+(\\d{1,2}:\\d{2}\\s*[APM]{2})\\.?\\s*New M-PESA balance is Ksh([\\d,]+\\.\\d{2})\\.(?:\\s*Transaction cost,?\\s*Ksh([\\d,]+\\.\\d{2})\\.?)?", RegexOption.IGNORE_CASE)) { m ->
-                SmsFields(m.groupValues[1], m.groupValues[2].replace(",","").toDoubleOrNull() ?: 0.0, "Safaricom", m.groupValues[5].replace(",","").toDoubleOrNull() ?: 0.0, m.groupValues.getOrNull(6)?.replace(",","")?.toDoubleOrNull() ?: 0.0, null)
-            },
-            RuleEntry(TransactionType.MANUAL_EXPENSE, Regex("([A-Z0-9]+)\\s+Confirmed\\.?\\s*Ksh([\\d,]+\\.\\d{2})\\s+deducted.*?settle your Fuliza", RegexOption.IGNORE_CASE)) { m ->
-                SmsFields(m.groupValues[1], m.groupValues[2].replace(",","").toDoubleOrNull() ?: 0.0, "Fuliza", 0.0, 0.0, null)
-            },
-            // Pochi la Biashara — payment to a business wallet (no account number, "sent to" phrasing)
-            RuleEntry(TransactionType.SEND_MONEY, Regex("([A-Z0-9]+)\\s+Confirmed\\.?\\s*Ksh([\\d,]+\\.\\d{2})\\s+sent to\\s+(.+?)\\s+Pochi la Biashara\\s+on\\s+(\\d{1,2}/\\d{1,2}/\\d{2,4})\\s+at\\s+(\\d{1,2}:\\d{2}\\s*[APM]{2})\\.?\\s*New M-PESA balance is Ksh([\\d,]+\\.\\d{2})\\.(?:\\s*Transaction cost,?\\s*Ksh([\\d,]+\\.\\d{2})\\.?)?", RegexOption.IGNORE_CASE)) { m ->
-                SmsFields(m.groupValues[1], m.groupValues[2].replace(",","").toDoubleOrNull() ?: 0.0, m.groupValues[3].trim(), m.groupValues[6].replace(",","").toDoubleOrNull() ?: 0.0, m.groupValues.getOrNull(7)?.replace(",","")?.toDoubleOrNull() ?: 0.0, null)
-            }
-        )
-
-        var fields: SmsFields? = null
-        var matchedType: TransactionType? = null
-
-        for (rule in rules) {
-            val match = rule.regex.find(body)
-            if (match != null) {
-                fields = rule.extract(match)
-                matchedType = rule.type
-                break
-            }
-        }
-
-        // Fallback only for confirmed money movements; failed, reversed, balance and limit notices are not transactions.
-        val looksLikeTransaction = body.contains("Confirmed", ignoreCase = true) &&
-            !body.startsWith("Failed", ignoreCase = true) &&
-            !body.contains("reversed", ignoreCase = true) &&
-            listOf("sent to", "paid to", "received", "Withdraw", "airtime").any { body.contains(it, ignoreCase = true) }
-        if (fields == null && looksLikeTransaction) {
-            fields = fallbackParseSms(body, timestamp)
-            if (fields != null) {
-                matchedType = when {
-                    body.contains("bought airtime", ignoreCase = true) -> TransactionType.AIRTIME
-                    body.contains("Fuliza", ignoreCase = true) -> TransactionType.MANUAL_EXPENSE
-                    body.contains("Withdraw", ignoreCase = true) -> TransactionType.WITHDRAW
-                    body.contains("sent to", ignoreCase = true) -> TransactionType.SEND_MONEY
-                    body.contains("received", ignoreCase = true) -> TransactionType.RECEIVE_MONEY
-                    body.contains("paid to", ignoreCase = true) && body.contains("Account Number", ignoreCase = true) -> TransactionType.PAYBILL
-                    body.contains("paid to", ignoreCase = true) -> TransactionType.BUY_GOODS
-                    else -> TransactionType.MANUAL_EXPENSE
-                }
-            }
-        }
-
-        if (fields != null && matchedType != null && fields.amount > 0.0) {
-            val payeeRaw = fields.payee.replace(Regex("\\s+\\d{4,}$"), "").trim()
-
-            var category = customRules.find { payeeRaw.contains(it.payeePattern, ignoreCase = true) }?.mappedCategory
-                ?: MerchantCategoryEngine.categorize(payeeRaw)
-            if (category == null) {
-                category = when (matchedType) {
-                    TransactionType.BUY_GOODS -> "Shopping"
-                    TransactionType.PAYBILL -> "Bills"
-                    TransactionType.SEND_MONEY -> "Transfer"
-                    TransactionType.RECEIVE_MONEY -> "Income"
-                    TransactionType.WITHDRAW -> "Cash"
-                    TransactionType.AIRTIME -> "Airtime"
-                    TransactionType.MANUAL_EXPENSE -> if (body.contains("Fuliza", ignoreCase = true)) "Fuliza" else "Other"
-                    else -> "Other"
-                }
-            }
-
-            val effectiveFuliza = if (matchedType == TransactionType.MANUAL_EXPENSE && body.contains("Fuliza", ignoreCase = true)) {
-                if (usedFulizaAmount > 0.0) usedFulizaAmount else fields.amount
-            } else {
-                usedFulizaAmount
-            }
-
-            results.add(
-                Transaction(
-                    amount = fields.amount,
-                    payee = payeeRaw,
-                    timestamp = timestamp,
-                    type = matchedType,
-                    remoteRef = fields.receipt,
-                    category = category,
-                    fee = fields.fee,
-                    balanceAfter = fields.balance,
-                    accountRef = fields.accountRef,
-                    isFeeTransaction = false,
-                    usedFulizaAmount = effectiveFuliza,
-                    originalSms = body
-                )
-            )
-        }
-
-        return results
-    }
-
-    private fun fallbackParseSms(body: String, timestamp: Long): SmsFields? {
-        val refRegex = Regex("^[A-Z0-9]+")
-        val ref = refRegex.find(body)?.value ?: "SMS_$timestamp"
-
-        val kshRegex = Regex("Ksh([\\d,]+\\.\\d{2})")
-        val amountMatch = kshRegex.find(body)
-        val amount = amountMatch?.groupValues?.getOrNull(1)?.replace(",", "")?.toDoubleOrNull() ?: return null
-
-        var payee = "M-PESA"
-        if (body.contains("sent to", ignoreCase = true)) {
-            val toRegex = Regex("sent to (.*?)(?= on| for|\\.|$)")
-            payee = toRegex.find(body)?.groupValues?.getOrNull(1)?.trim() ?: payee
-        } else if (body.contains("paid to", ignoreCase = true)) {
-            val toRegex = Regex("paid to (.*?)(?= on| for|\\.|$)")
-            payee = toRegex.find(body)?.groupValues?.getOrNull(1)?.trim() ?: payee
-        } else if (body.contains("from", ignoreCase = true)) {
-            val fromRegex = Regex("from (.*?)(?= on| for|\\.|$)")
-            payee = fromRegex.find(body)?.groupValues?.getOrNull(1)?.trim() ?: payee
-        }
-
-        var fee = 0.0
-        val feeRegex = Regex("Transaction cost[s]?[^\\d]*([\\d,]+\\.\\d{2})", RegexOption.IGNORE_CASE)
-        feeRegex.find(body)?.let { fee = it.groupValues[1].replace(",", "").toDoubleOrNull() ?: 0.0 }
-
-        var balanceAfter = 0.0
-        val balanceRegex = Regex("balance is Ksh([\\d,]+\\.\\d{2})", RegexOption.IGNORE_CASE)
-        balanceRegex.find(body)?.let { balanceAfter = it.groupValues[1].replace(",", "").toDoubleOrNull() ?: 0.0 }
-
-        var accountRef: String? = null
-        val accountRegex = Regex("Account Number (.+?) on", RegexOption.IGNORE_CASE)
-        accountRegex.find(body)?.let { accountRef = it.groupValues[1].trim() }
-
-        return SmsFields(ref, amount, payee, balanceAfter, fee, accountRef)
-    }
-
     // ── Balance visibility ───────────────────────────────────────────────────
     fun toggleBalanceVisibility() {
         balanceHideJob?.cancel()
@@ -1029,7 +717,8 @@ class PesaViewModel(
                     TransactionType.WITHDRAW, TransactionType.RECEIVE_MONEY, TransactionType.AIRTIME,
                     TransactionType.FULIZA, TransactionType.POCHI_TRANSFER, 
                     TransactionType.MSHWARI_TRANSFER
-                ) && it.balanceAfter >= 0.0
+                ) && it.balanceAfter >= 0.0 ||
+                    (it.type == TransactionType.MANUAL_TRANSFER && it.balanceAfter > 0.0)
             }
             .maxByOrNull { it.timestamp }?.balanceAfter ?: 0.0
         val globalBudget = budgets.find { it.category == "Overall" }
@@ -1287,8 +976,12 @@ class PesaViewModel(
                     else -> "in $daysUntil days"
                 }
                 val msg = "${bill.name} is due $timeLabel — KES ${"%.2f".format(bill.amount)}"
-                addNotification(msg)
-                notificationHelper?.showBillAlert("Upcoming Bill", msg)
+                // At most once a day per bill; showBillAlert already stores the in-app entry.
+                val recent = repository.allNotifications.first()
+                    .any { it.message == msg && now - it.timestamp < 20L * 60 * 60 * 1000 }
+                if (!recent) {
+                    notificationHelper?.showBillAlert("Upcoming Bill", msg) ?: addNotification(msg)
+                }
             }
         }
     }
@@ -1375,8 +1068,13 @@ class PesaViewModel(
     private fun checkBudgetThresholds() {
         if (notificationHelper == null) return
         viewModelScope.launch {
-            val monthYear = currentMonthYearString.value
-            val currentMonthStartMs = currentMonthStart.value
+            // Always the real current month, not whichever month the dashboard is showing.
+            val currentMonthStartMs = Calendar.getInstance().apply {
+                set(Calendar.DAY_OF_MONTH, 1)
+                set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0)
+                set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+            }.timeInMillis
+            val monthYear = SimpleDateFormat("MM/yyyy", Locale.getDefault()).format(Date(currentMonthStartMs))
             val budgets = repository.getBudgetsForMonth(monthYear).firstOrNull() ?: emptyList()
             val currentMonthEndMs = Calendar.getInstance().apply {
                 timeInMillis = currentMonthStartMs; add(Calendar.MONTH, 1)
@@ -1390,12 +1088,10 @@ class PesaViewModel(
                     percentage >= 1.0 -> {
                         val msg = "You have exceeded your monthly budget!"
                         notificationHelper.showBudgetAlert("Budget Exceeded", msg)
-                        addNotification(msg)
                     }
                     percentage >= 0.8 -> {
                         val msg = "You've used ${"%.0f".format(percentage * 100)}% of your monthly budget."
                         notificationHelper.showBudgetAlert("Budget Warning", msg)
-                        addNotification(msg)
                     }
                 }
             }
@@ -1437,11 +1133,21 @@ class PesaViewModel(
         }
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                manager.syncPurchases()
-                _promoMessage.value = "Purchases restored"
+                _promoMessage.value = when (manager.syncPurchases()) {
+                    null -> "Couldn't reach Google Play. Try again."
+                    0 -> "No purchases found to restore."
+                    else -> "Purchases restored"
+                }
             } catch (e: Exception) {
                 _promoMessage.value = "Could not restore purchases"
             }
+        }
+    }
+
+    fun launchPurchase(activity: android.app.Activity, sku: String) {
+        val result = subscriptionManager?.launchBillingFlow(activity, sku)
+        if (result?.responseCode != com.android.billingclient.api.BillingClient.BillingResponseCode.OK) {
+            _promoMessage.value = "Couldn't open Google Play checkout. Check your connection and try again."
         }
     }
 
@@ -1455,7 +1161,8 @@ class PesaViewModel(
                     is com.pesalytics.data.billing.PromoGrant.Monthly     -> "✅ 1 month Premium granted!"
                     is com.pesalytics.data.billing.PromoGrant.Quarterly   -> "✅ 3 months Premium granted!"
                     is com.pesalytics.data.billing.PromoGrant.Yearly      -> "✅ 1 year Premium granted!"
-                    is com.pesalytics.data.billing.PromoGrant.Trial14Days, is com.pesalytics.data.billing.PromoGrant.Trial30Days -> "✅ 30-day trial extended!"
+                    is com.pesalytics.data.billing.PromoGrant.Trial14Days -> "✅ 14 days of Premium granted!"
+                    is com.pesalytics.data.billing.PromoGrant.Trial30Days -> "✅ 30-day trial extended!"
                 }
                 is PromoResult.AlreadyRedeemed    -> "This code has already been used on this device."
                 is PromoResult.Invalid            -> "Invalid promo code. Check and try again."

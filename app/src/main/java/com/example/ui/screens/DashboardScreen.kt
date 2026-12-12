@@ -1,5 +1,6 @@
 package com.pesalytics.ui.screens
 
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.graphics.luminance
 
 import android.os.Build
@@ -337,6 +338,7 @@ fun DashboardScreen(
         TransactionDetailsSheet(
             transaction = txn,
             onDismiss = { showTransactionDetails = false },
+            onDelete = { viewModel.deleteTransaction(txn.id); showTransactionDetails = false },
             onEditCategory = { showCategoryEdit = true },
             onShare = {
                 val sendIntent: android.content.Intent = android.content.Intent().apply {
@@ -1187,8 +1189,21 @@ fun TransactionDetailsSheet(
     onDismiss: () -> Unit,
     onEditCategory: () -> Unit,
     onShare: () -> Unit,
+    onDelete: () -> Unit,
     onViewPayeeHistory: (() -> Unit)? = null
 ) {
+    var confirmDelete by remember { mutableStateOf(false) }
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("Delete transaction?") },
+            text = { Text("It will be removed from your totals and reports. This can't be undone.") },
+            confirmButton = {
+                TextButton(onClick = { confirmDelete = false; onDelete() }) { Text("Delete", color = ExpenseRed) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } }
+        )
+    }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val coroutineScope = rememberCoroutineScope()
 
@@ -1203,6 +1218,7 @@ fun TransactionDetailsSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(androidx.compose.foundation.rememberScrollState())
                 .padding(horizontal = 24.dp)
                 .padding(bottom = 32.dp)
         ) {
@@ -1376,6 +1392,10 @@ fun TransactionDetailsSheet(
                 )
             }
 
+            Spacer(modifier = Modifier.height(8.dp))
+            TextButton(onClick = { confirmDelete = true }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                Text("Delete transaction", color = ExpenseRed)
+            }
         }
     }
 }

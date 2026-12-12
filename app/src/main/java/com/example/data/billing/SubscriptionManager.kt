@@ -92,14 +92,20 @@ class SubscriptionManager(private val context: Context) : PurchasesUpdatedListen
             .associateBy { it.productId }
     }
 
-    suspend fun syncPurchases() {
+    /** Number of owned purchases found, or null when Google Play can't be reached. */
+    suspend fun syncPurchases(): Int? {
+        if (!billingClient.isReady) return null
         val subs = billingClient.queryPurchasesAsync(
             QueryPurchasesParams.newBuilder().setProductType(BillingClient.ProductType.SUBS).build()
         )
         val inapp = billingClient.queryPurchasesAsync(
             QueryPurchasesParams.newBuilder().setProductType(BillingClient.ProductType.INAPP).build()
         )
-        processPurchases(subs.purchasesList + inapp.purchasesList)
+        if (subs.billingResult.responseCode != BillingClient.BillingResponseCode.OK ||
+            inapp.billingResult.responseCode != BillingClient.BillingResponseCode.OK) return null
+        val owned = subs.purchasesList + inapp.purchasesList
+        processPurchases(owned)
+        return owned.count { it.purchaseState == Purchase.PurchaseState.PURCHASED }
     }
 
     private val purchaseMutex = kotlinx.coroutines.sync.Mutex()
@@ -115,7 +121,10 @@ class SubscriptionManager(private val context: Context) : PurchasesUpdatedListen
                     if (ack.responseCode != BillingClient.BillingResponseCode.OK) continue
                 }
                 val tier = tierFromProducts(purchase.products) ?: continue
-                val expiryMs = purchase.purchaseTime + expiryDurationMs(tier)
+                if (_state.value.isLifetime && tier != SubscriptionTier.PREMIUM_LIFETIME) continue
+                // purchaseTime doesn't necessarily move on renewal: an active purchase always extends access.
+                val expiryMs = if (tier == SubscriptionTier.PREMIUM_LIFETIME) Long.MAX_VALUE / 2 else
+                    maxOf(purchase.purchaseTime + expiryDurationMs(tier), System.currentTimeMillis() + TimeUnit.DAYS.toMillis(3))
                 savePlayBillingState(tier, purchase.purchaseToken, expiryMs)
                 _state.value = loadStateFromPrefs()
             }
@@ -235,7 +244,10 @@ class SubscriptionManager(private val context: Context) : PurchasesUpdatedListen
             is PromoGrant.Yearly -> prefs.edit()
                 .putString("tier", SubscriptionTier.PREMIUM_YEARLY.name)
                 .putLong("expiry_ms", now + TimeUnit.DAYS.toMillis(366)).apply()
-            is PromoGrant.Trial14Days, is PromoGrant.Trial30Days -> prefs.edit()
+            // Trials run 30 days from trial_start, so a 14-day grant starts 16 days "ago".
+            is PromoGrant.Trial14Days -> prefs.edit()
+                .putLong("trial_start_ms", System.currentTimeMillis() - TimeUnit.DAYS.toMillis(16)).apply()
+            is PromoGrant.Trial30Days -> prefs.edit()
                 .putLong("trial_start_ms", System.currentTimeMillis()).apply()
         }
         _state.value = loadStateFromPrefs()

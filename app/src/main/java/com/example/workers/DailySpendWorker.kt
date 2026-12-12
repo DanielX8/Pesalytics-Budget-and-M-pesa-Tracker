@@ -138,15 +138,18 @@ class DailySpendWorker(appContext: Context, workerParams: WorkerParameters) :
         val tierName = subPrefs.getString("tier", "FREE") ?: "FREE"
         val trialStartMs = subPrefs.getLong("trial_start_ms", 0L)
         val paymentExpiryMs = subPrefs.getLong("expiry_ms", 0L)
+        // Trials and referral premium leave the stored tier as FREE, so derive them from their own keys.
+        val trialEndMs = if (trialStartMs > 0L) trialStartMs + TimeUnit.DAYS.toMillis(30) else 0L
+        val isTrial = tierName == "FREE" || tierName == "TRIAL"
         val effectiveExpiryMs = when (tierName) {
-            "TRIAL" -> if (trialStartMs > 0L) trialStartMs + TimeUnit.DAYS.toMillis(30) else 0L
+            "FREE", "TRIAL" -> maxOf(trialEndMs, subPrefs.getLong("referral_expiry_ms", 0L))
             "PREMIUM_MONTHLY", "PREMIUM_QUARTERLY", "PREMIUM_YEARLY" -> paymentExpiryMs
             else -> 0L
         }
-        if (effectiveExpiryMs > 0L) {
+        if (effectiveExpiryMs > now) {
             val daysLeft = ((effectiveExpiryMs - now) / (1000 * 60 * 60 * 24)).toInt()
             if (daysLeft in 0..3) {
-                notif.showSubscriptionExpiryAlert(isTrial = tierName == "TRIAL", daysLeft = daysLeft)
+                notif.showSubscriptionExpiryAlert(isTrial = isTrial, daysLeft = daysLeft)
             }
         }
 
