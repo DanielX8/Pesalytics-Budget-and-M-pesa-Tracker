@@ -5,7 +5,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
-## [1.6.6] - 2026-12-13 · Accuracy & Billing Fixes
+## [1.6.7] - 2026-12-13 · Accuracy & Billing Fixes
 
 ### Fixed
 - **Balance checks are no longer expenses**: Balance enquiries and failed payments are ignored, and old wrong entries are removed automatically.
@@ -15,6 +15,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 - **Delete a transaction** from its details screen.
+
+### Changed
+- Pesalytics now requires Android 7.0 or newer.
 
 ---
 
